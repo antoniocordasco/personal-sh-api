@@ -1,0 +1,23 @@
+# Runs typecheck + lint + format check on every push to main and every pull request.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22 # same as the Docker image
+          cache: npm
+
+      # also runs `prisma generate` (postinstall), which the typecheck needs
+      - run: npm ci
+
+      - run: npm run check
