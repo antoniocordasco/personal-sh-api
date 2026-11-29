@@ -171,7 +171,9 @@ export const resolvers = {
       console.log(`  → me query for ${auth.sub}`);
 
       const user = await getOrCreateUser(auth);
-      console.log(`  ✓ returning user #${user.id} (${user.email ?? user.name ?? 'no profile info'})`);
+      console.log(
+        `  ✓ returning user #${user.id} (${user.email ?? user.name ?? 'no profile info'})`,
+      );
       return user;
     },
   },

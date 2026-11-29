@@ -13,8 +13,25 @@ npm run dev          # restarts on file changes
 Open http://localhost:4000 for Apollo Sandbox and try:
 
 ```graphql
-{ hello(name: "Antonio") serverTime }
+{
+  hello(name: "Antonio")
+  serverTime
+}
 ```
+
+## Code quality
+
+```bash
+npm run check        # typecheck + lint + format check (run before committing)
+npm run lint:fix     # auto-fix lint problems where possible
+npm run format       # format everything with Prettier
+```
+
+A pre-commit hook (husky + lint-staged) runs ESLint and Prettier on the staged files, auto-fixing what it can,
+then typechecks the project. A commit is blocked if problems remain (`git commit --no-verify` skips it).
+
+ESLint uses typescript-eslint's type-checked rules (e.g. unhandled promises). TypeScript is pinned to 6.0
+because typescript-eslint doesn't support TypeScript 7 yet.
 
 ## Production
 

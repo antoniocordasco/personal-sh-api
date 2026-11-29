@@ -14,9 +14,9 @@ services:
       - pgdata:/var/lib/postgresql/data
     # only reachable from the server itself (use an SSH tunnel to connect from the Mac)
     ports:
-      - "127.0.0.1:5432:5432"
+      - '127.0.0.1:5432:5432'
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U personal_sh -d personal_sh"]
+      test: ['CMD-SHELL', 'pg_isready -U personal_sh -d personal_sh']
       interval: 5s
       timeout: 3s
       retries: 10
@@ -34,7 +34,7 @@ services:
       AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:?set AUTH0_AUDIENCE in .env}
       DATABASE_URL: postgresql://personal_sh:${POSTGRES_PASSWORD}@db:5432/personal_sh?schema=public
     ports:
-      - "4000:4000"
+      - '4000:4000'
 
 volumes:
   pgdata:
