@@ -20,6 +20,8 @@ export const typeDefs = /* GraphQL */ `
   type Mutation {
     "Saves the logged-in user's profile. Fields left out are unchanged; null clears a field."
     updateProfile(input: ProfileInput!): User!
+    "Saves the profile answers from onboarding (any subset, or none if skipped) and marks onboarding as done."
+    completeOnboarding(input: ProfileInput!): User!
   }
 
   enum Sex {
@@ -66,6 +68,8 @@ export const typeDefs = /* GraphQL */ `
     heightCm: Int
     weightKg: Float
     age: Int
+    "False until the user finishes or skips onboarding"
+    onboarded: Boolean!
   }
 `;
 
@@ -83,6 +87,21 @@ const PROFILE_LIMITS = {
   weightKg: { min: 20, max: 300, label: 'Weight' },
   age: { min: 13, max: 120, label: 'Age' },
 } as const;
+
+/**
+ * Turns profile input into Prisma update data.
+ * undefined = leave unchanged, null = clear (a list can't be null, so it becomes []).
+ */
+function profileData(input: ProfileInput) {
+  const { styles, sex, heightCm, weightKg, age } = input;
+  return {
+    styles: styles === undefined ? undefined : [...new Set(styles ?? [])],
+    sex,
+    heightCm,
+    weightKg,
+    age,
+  };
+}
 
 /** Throws a BAD_USER_INPUT error if a numeric field is outside its allowed range. */
 function validateProfile(input: ProfileInput): void {
@@ -186,24 +205,32 @@ export const resolvers = {
 
       // make sure the row exists (e.g. the very first request is a save)
       const user = await getOrCreateUser(auth);
-      const { styles, sex, heightCm, weightKg, age } = args.input;
       const updated = await prisma.user.update({
         where: { id: user.id },
-        // undefined = leave unchanged, null = clear (a list can't be null, so it becomes [])
-        data: {
-          styles: styles === undefined ? undefined : [...new Set(styles ?? [])],
-          sex,
-          heightCm,
-          weightKg,
-          age,
-        },
+        data: profileData(args.input),
       });
       console.log(`  ✓ profile saved for user #${updated.id}`);
+      return updated;
+    },
+
+    completeOnboarding: async (_parent: unknown, args: { input: ProfileInput }, ctx: Context) => {
+      const auth = requireUser(ctx);
+      console.log(`  → completeOnboarding for ${auth.sub}`);
+      validateProfile(args.input);
+
+      const user = await getOrCreateUser(auth);
+      const updated = await prisma.user.update({
+        where: { id: user.id },
+        // keep the original date if onboarding is somehow completed twice
+        data: { ...profileData(args.input), onboardedAt: user.onboardedAt ?? new Date() },
+      });
+      console.log(`  ✓ onboarding completed for user #${updated.id}`);
       return updated;
     },
   },
 
   User: {
     createdAt: (user: User) => user.createdAt.toISOString(),
+    onboarded: (user: User) => user.onboardedAt !== null,
   },
 };
