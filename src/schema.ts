@@ -50,8 +50,8 @@ export const typeDefs = /* GraphQL */ `
     heightCm: Int
     "Weight in kilograms (20–300)"
     weightKg: Float
-    "Age in years (13–120)"
-    age: Int
+    "Date of birth as YYYY-MM-DD (the user must be 13–120 years old)"
+    dateOfBirth: String
   }
 
   type User {
@@ -67,7 +67,8 @@ export const typeDefs = /* GraphQL */ `
     sex: Sex
     heightCm: Int
     weightKg: Float
-    age: Int
+    "Date of birth as YYYY-MM-DD"
+    dateOfBirth: String
     "False until the user finishes or skips onboarding"
     onboarded: Boolean!
   }
@@ -78,42 +79,79 @@ type ProfileInput = {
   sex?: Sex | null;
   heightCm?: number | null;
   weightKg?: number | null;
-  age?: number | null;
+  dateOfBirth?: string | null;
 };
 
 // Allowed ranges for the numeric profile fields (inclusive).
 const PROFILE_LIMITS = {
   heightCm: { min: 50, max: 250, label: 'Height' },
   weightKg: { min: 20, max: 300, label: 'Weight' },
-  age: { min: 13, max: 120, label: 'Age' },
 } as const;
+
+// Allowed age range, checked against the date of birth.
+const MIN_AGE = 13;
+const MAX_AGE = 120;
+
+function badInput(message: string, field: string): GraphQLError {
+  return new GraphQLError(message, { extensions: { code: 'BAD_USER_INPUT', field } });
+}
+
+/** Parses a strict YYYY-MM-DD calendar date as midnight UTC, or returns null if it isn't one. */
+function parseIsoDate(value: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const [year, month, day] = match.slice(1).map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  // reject dates that rolled over, e.g. 2001-02-30 → 2001-03-02
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date : null;
+}
+
+/** Whole years between a date of birth and today (both as UTC calendar dates). */
+function ageOn(dateOfBirth: Date, today: Date): number {
+  const age = today.getUTCFullYear() - dateOfBirth.getUTCFullYear();
+  const birthdayPassed =
+    today.getUTCMonth() > dateOfBirth.getUTCMonth() ||
+    (today.getUTCMonth() === dateOfBirth.getUTCMonth() &&
+      today.getUTCDate() >= dateOfBirth.getUTCDate());
+  return birthdayPassed ? age : age - 1;
+}
+
+/** Turns a YYYY-MM-DD string from the client into a Date, or throws BAD_USER_INPUT. */
+function parseDateOfBirth(value: string): Date {
+  const date = parseIsoDate(value);
+  if (!date) throw badInput('Date of birth must be a valid date (YYYY-MM-DD)', 'dateOfBirth');
+  const age = ageOn(date, new Date());
+  if (age < MIN_AGE || age > MAX_AGE) {
+    throw badInput(`You must be between ${MIN_AGE} and ${MAX_AGE} years old`, 'dateOfBirth');
+  }
+  return date;
+}
 
 /**
  * Turns profile input into Prisma update data.
  * undefined = leave unchanged, null = clear (a list can't be null, so it becomes []).
  */
 function profileData(input: ProfileInput) {
-  const { styles, sex, heightCm, weightKg, age } = input;
+  const { styles, sex, heightCm, weightKg, dateOfBirth } = input;
   return {
     styles: styles === undefined ? undefined : [...new Set(styles ?? [])],
     sex,
     heightCm,
     weightKg,
-    age,
+    dateOfBirth: dateOfBirth == null ? dateOfBirth : parseDateOfBirth(dateOfBirth),
   };
 }
 
-/** Throws a BAD_USER_INPUT error if a numeric field is outside its allowed range. */
+/** Throws a BAD_USER_INPUT error if a field is outside its allowed range or not a valid date. */
 function validateProfile(input: ProfileInput): void {
   for (const [field, { min, max, label }] of Object.entries(PROFILE_LIMITS)) {
     const value = input[field as keyof typeof PROFILE_LIMITS];
     if (value == null) continue; // not sent, or being cleared
     if (!Number.isFinite(value) || value < min || value > max) {
-      throw new GraphQLError(`${label} must be between ${min} and ${max}`, {
-        extensions: { code: 'BAD_USER_INPUT', field },
-      });
+      throw badInput(`${label} must be between ${min} and ${max}`, field);
     }
   }
+  if (input.dateOfBirth != null) parseDateOfBirth(input.dateOfBirth);
 }
 
 function requireUser(ctx: Context): AuthUser {
@@ -231,6 +269,8 @@ export const resolvers = {
 
   User: {
     createdAt: (user: User) => user.createdAt.toISOString(),
+    // stored as a DATE, which Prisma returns as midnight UTC
+    dateOfBirth: (user: User) => user.dateOfBirth?.toISOString().slice(0, 10) ?? null,
     onboarded: (user: User) => user.onboardedAt !== null,
   },
 };
