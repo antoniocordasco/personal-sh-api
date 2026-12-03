@@ -27,6 +27,16 @@ model User {
   /// Calendar date only (no time or time zone)
   dateOfBirth DateTime?       @map("date_of_birth") @db.Date
 
+  // Suggestion schedule — the occasion for each day of the week; null = day off (no suggestions).
+  // New users start with weekdays = work and the weekend = leisure.
+  mondayOccasion    Occasion? @default(WORK) @map("monday_occasion")
+  tuesdayOccasion   Occasion? @default(WORK) @map("tuesday_occasion")
+  wednesdayOccasion Occasion? @default(WORK) @map("wednesday_occasion")
+  thursdayOccasion  Occasion? @default(WORK) @map("thursday_occasion")
+  fridayOccasion    Occasion? @default(WORK) @map("friday_occasion")
+  saturdayOccasion  Occasion? @default(LEISURE) @map("saturday_occasion")
+  sundayOccasion    Occasion? @default(LEISURE) @map("sunday_occasion")
+
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
   onboardedAt DateTime? @map("onboarded_at")
 
@@ -39,6 +49,13 @@ enum Sex {
   OTHER
 
   @@map("sex")
+}
+
+enum Occasion {
+  WORK
+  LEISURE
+
+  @@map("occasion")
 }
 
 enum ClothingStyle {

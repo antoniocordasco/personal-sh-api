@@ -3,7 +3,7 @@ import { GraphQLError } from 'graphql';
 import type { AuthUser } from './auth.js';
 import { config } from './config.js';
 import { prisma } from './db.js';
-import type { ClothingStyle, Sex, User } from './generated/prisma/client.js';
+import type { ClothingStyle, Occasion, Sex, User } from './generated/prisma/client.js';
 
 export type Context = {
   user: AuthUser | null;
@@ -42,6 +42,33 @@ export const typeDefs = /* GraphQL */ `
     VINTAGE
   }
 
+  enum Occasion {
+    WORK
+    LEISURE
+  }
+
+  "The occasion for each day of the week. null = day off (no suggestions that day)."
+  type Schedule {
+    monday: Occasion
+    tuesday: Occasion
+    wednesday: Occasion
+    thursday: Occasion
+    friday: Occasion
+    saturday: Occasion
+    sunday: Occasion
+  }
+
+  "Days left out are unchanged; null switches a day off."
+  input ScheduleInput {
+    monday: Occasion
+    tuesday: Occasion
+    wednesday: Occasion
+    thursday: Occasion
+    friday: Occasion
+    saturday: Occasion
+    sunday: Occasion
+  }
+
   input ProfileInput {
     "Replaces the whole list; send [] (or null) to clear it"
     styles: [ClothingStyle!]
@@ -52,6 +79,8 @@ export const typeDefs = /* GraphQL */ `
     weightKg: Float
     "Date of birth as YYYY-MM-DD (the user must be 13–120 years old)"
     dateOfBirth: String
+    "The occasion for each day of the week"
+    schedule: ScheduleInput
   }
 
   type User {
@@ -69,6 +98,8 @@ export const typeDefs = /* GraphQL */ `
     weightKg: Float
     "Date of birth as YYYY-MM-DD"
     dateOfBirth: String
+    "The occasion for each day of the week (new users: weekdays work, weekend leisure)"
+    schedule: Schedule!
     "False until the user finishes or skips onboarding"
     onboarded: Boolean!
   }
@@ -80,7 +111,32 @@ type ProfileInput = {
   heightCm?: number | null;
   weightKg?: number | null;
   dateOfBirth?: string | null;
+  schedule?: ScheduleInput | null;
 };
+
+// Days of the week, Monday first, and the database column for each one's occasion.
+const WEEKDAYS = {
+  monday: 'mondayOccasion',
+  tuesday: 'tuesdayOccasion',
+  wednesday: 'wednesdayOccasion',
+  thursday: 'thursdayOccasion',
+  friday: 'fridayOccasion',
+  saturday: 'saturdayOccasion',
+  sunday: 'sundayOccasion',
+} as const satisfies Record<string, keyof User>;
+type Weekday = keyof typeof WEEKDAYS;
+type ScheduleInput = Partial<Record<Weekday, Occasion | null>>;
+type ScheduleColumns = Partial<Record<(typeof WEEKDAYS)[Weekday], Occasion | null>>;
+
+/** Turns schedule input into the per-day columns (days left out are unchanged). */
+function scheduleData(schedule: ScheduleInput | null | undefined): ScheduleColumns {
+  const data: ScheduleColumns = {};
+  if (!schedule) return data;
+  for (const [day, column] of Object.entries(WEEKDAYS) as [Weekday, (typeof WEEKDAYS)[Weekday]][]) {
+    if (schedule[day] !== undefined) data[column] = schedule[day];
+  }
+  return data;
+}
 
 // Allowed ranges for the numeric profile fields (inclusive).
 const PROFILE_LIMITS = {
@@ -132,13 +188,14 @@ function parseDateOfBirth(value: string): Date {
  * undefined = leave unchanged, null = clear (a list can't be null, so it becomes []).
  */
 function profileData(input: ProfileInput) {
-  const { styles, sex, heightCm, weightKg, dateOfBirth } = input;
+  const { styles, sex, heightCm, weightKg, dateOfBirth, schedule } = input;
   return {
     styles: styles === undefined ? undefined : [...new Set(styles ?? [])],
     sex,
     heightCm,
     weightKg,
     dateOfBirth: dateOfBirth == null ? dateOfBirth : parseDateOfBirth(dateOfBirth),
+    ...scheduleData(schedule),
   };
 }
 
@@ -272,5 +329,7 @@ export const resolvers = {
     // stored as a DATE, which Prisma returns as midnight UTC
     dateOfBirth: (user: User) => user.dateOfBirth?.toISOString().slice(0, 10) ?? null,
     onboarded: (user: User) => user.onboardedAt !== null,
+    schedule: (user: User) =>
+      Object.fromEntries(Object.entries(WEEKDAYS).map(([day, column]) => [day, user[column]])),
   },
 };
