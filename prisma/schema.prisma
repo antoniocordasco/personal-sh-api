@@ -20,11 +20,12 @@ model User {
   updatedAt DateTime @updatedAt @map("updated_at")
 
   // Profile — all optional, filled in by the user on the Profile screen
-  styles   ClothingStyle[] @default([])
-  sex      Sex?
-  heightCm Int?            @map("height_cm")
-  weightKg Float?          @map("weight_kg")
-  age      Int?
+  styles      ClothingStyle[] @default([])
+  sex         Sex?
+  heightCm    Int?            @map("height_cm")
+  weightKg    Float?          @map("weight_kg")
+  /// Calendar date only (no time or time zone)
+  dateOfBirth DateTime?       @map("date_of_birth") @db.Date
 
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
   onboardedAt DateTime? @map("onboarded_at")
