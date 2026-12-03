@@ -27,20 +27,37 @@ model User {
   /// Calendar date only (no time or time zone)
   dateOfBirth DateTime?       @map("date_of_birth") @db.Date
 
-  // Suggestion schedule — the occasion for each day of the week; null = day off (no suggestions).
-  // New users start with weekdays = work and the weekend = leisure.
-  mondayOccasion    Occasion? @default(WORK) @map("monday_occasion")
-  tuesdayOccasion   Occasion? @default(WORK) @map("tuesday_occasion")
-  wednesdayOccasion Occasion? @default(WORK) @map("wednesday_occasion")
-  thursdayOccasion  Occasion? @default(WORK) @map("thursday_occasion")
-  fridayOccasion    Occasion? @default(WORK) @map("friday_occasion")
-  saturdayOccasion  Occasion? @default(LEISURE) @map("saturday_occasion")
-  sundayOccasion    Occasion? @default(LEISURE) @map("sunday_occasion")
+  /// Suggestion schedule: one row per day of the week (created with the user)
+  scheduleDays ScheduleDay[]
 
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
   onboardedAt DateTime? @map("onboarded_at")
 
   @@map("users")
+}
+
+/// One day of a user's suggestion schedule. Every user has 7 rows, one per weekday.
+model ScheduleDay {
+  userId   Int       @map("user_id")
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  weekday  Weekday
+  /// What the day is for; null = day off (no suggestions)
+  occasion Occasion?
+
+  @@id([userId, weekday])
+  @@map("schedule_days")
+}
+
+enum Weekday {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+
+  @@map("weekday")
 }
 
 enum Sex {
