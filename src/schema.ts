@@ -3,7 +3,7 @@ import { GraphQLError } from 'graphql';
 import type { AuthUser } from './auth.js';
 import { config } from './config.js';
 import { prisma } from './db.js';
-import type { ClothingStyle, Sex, User } from './generated/prisma/client.js';
+import type { ClothingStyle, Occasion, Sex, User, Weekday } from './generated/prisma/client.js';
 
 export type Context = {
   user: AuthUser | null;
@@ -42,6 +42,33 @@ export const typeDefs = /* GraphQL */ `
     VINTAGE
   }
 
+  enum Occasion {
+    WORK
+    LEISURE
+  }
+
+  "The occasion for each day of the week. null = day off (no suggestions that day)."
+  type Schedule {
+    monday: Occasion
+    tuesday: Occasion
+    wednesday: Occasion
+    thursday: Occasion
+    friday: Occasion
+    saturday: Occasion
+    sunday: Occasion
+  }
+
+  "Days left out are unchanged; null switches a day off."
+  input ScheduleInput {
+    monday: Occasion
+    tuesday: Occasion
+    wednesday: Occasion
+    thursday: Occasion
+    friday: Occasion
+    saturday: Occasion
+    sunday: Occasion
+  }
+
   input ProfileInput {
     "Replaces the whole list; send [] (or null) to clear it"
     styles: [ClothingStyle!]
@@ -52,6 +79,8 @@ export const typeDefs = /* GraphQL */ `
     weightKg: Float
     "Date of birth as YYYY-MM-DD (the user must be 13–120 years old)"
     dateOfBirth: String
+    "The occasion for each day of the week"
+    schedule: ScheduleInput
   }
 
   type User {
@@ -69,6 +98,8 @@ export const typeDefs = /* GraphQL */ `
     weightKg: Float
     "Date of birth as YYYY-MM-DD"
     dateOfBirth: String
+    "The occasion for each day of the week (new users: weekdays work, weekend leisure)"
+    schedule: Schedule!
     "False until the user finishes or skips onboarding"
     onboarded: Boolean!
   }
@@ -80,7 +111,54 @@ type ProfileInput = {
   heightCm?: number | null;
   weightKg?: number | null;
   dateOfBirth?: string | null;
+  schedule?: ScheduleInput | null;
 };
+
+// GraphQL's day names, Monday first, and the database's Weekday value for each.
+const WEEKDAYS = {
+  monday: 'MONDAY',
+  tuesday: 'TUESDAY',
+  wednesday: 'WEDNESDAY',
+  thursday: 'THURSDAY',
+  friday: 'FRIDAY',
+  saturday: 'SATURDAY',
+  sunday: 'SUNDAY',
+} as const satisfies Record<string, Weekday>;
+type DayName = keyof typeof WEEKDAYS;
+type ScheduleInput = Partial<Record<DayName, Occasion | null>>;
+const DAYS = Object.entries(WEEKDAYS) as [DayName, Weekday][];
+
+// New users' week (the migration gave existing users the same): weekdays = work, weekend = leisure.
+const DEFAULT_SCHEDULE: Record<DayName, Occasion | null> = {
+  monday: 'WORK',
+  tuesday: 'WORK',
+  wednesday: 'WORK',
+  thursday: 'WORK',
+  friday: 'WORK',
+  saturday: 'LEISURE',
+  sunday: 'LEISURE',
+};
+
+/** The 7 schedule_days rows a new user starts with. */
+const defaultScheduleRows = () =>
+  DAYS.map(([day, weekday]) => ({ weekday, occasion: DEFAULT_SCHEDULE[day] }));
+
+/**
+ * A nested write that saves the days that were sent (days left out are unchanged).
+ * Upsert rather than update, so a missing row is created instead of failing.
+ */
+function scheduleWrite(schedule: ScheduleInput | null | undefined, userId: number) {
+  if (!schedule) return undefined;
+  const upsert = DAYS.filter(([day]) => schedule[day] !== undefined).map(([day, weekday]) => {
+    const occasion = schedule[day] ?? null;
+    return {
+      where: { userId_weekday: { userId, weekday } },
+      create: { weekday, occasion },
+      update: { occasion },
+    };
+  });
+  return upsert.length > 0 ? { upsert } : undefined;
+}
 
 // Allowed ranges for the numeric profile fields (inclusive).
 const PROFILE_LIMITS = {
@@ -128,17 +206,18 @@ function parseDateOfBirth(value: string): Date {
 }
 
 /**
- * Turns profile input into Prisma update data.
+ * Turns profile input into Prisma update data for the user `userId`.
  * undefined = leave unchanged, null = clear (a list can't be null, so it becomes []).
  */
-function profileData(input: ProfileInput) {
-  const { styles, sex, heightCm, weightKg, dateOfBirth } = input;
+function profileData(input: ProfileInput, userId: number) {
+  const { styles, sex, heightCm, weightKg, dateOfBirth, schedule } = input;
   return {
     styles: styles === undefined ? undefined : [...new Set(styles ?? [])],
     sex,
     heightCm,
     weightKg,
     dateOfBirth: dateOfBirth == null ? dateOfBirth : parseDateOfBirth(dateOfBirth),
+    scheduleDays: scheduleWrite(schedule, userId),
   };
 }
 
@@ -211,7 +290,12 @@ async function getOrCreateUser(auth: AuthUser): Promise<User> {
     // upsert, not create: two simultaneous first requests must not fail on the unique auth0Id
     where: { auth0Id: auth.sub },
     update: {},
-    create: { auth0Id: auth.sub, email: profile.email ?? null, name: profile.name ?? null },
+    create: {
+      auth0Id: auth.sub,
+      email: profile.email ?? null,
+      name: profile.name ?? null,
+      scheduleDays: { create: defaultScheduleRows() },
+    },
   });
   console.log(`  + created user #${created.id} for ${auth.sub}`);
   return created;
@@ -245,7 +329,7 @@ export const resolvers = {
       const user = await getOrCreateUser(auth);
       const updated = await prisma.user.update({
         where: { id: user.id },
-        data: profileData(args.input),
+        data: profileData(args.input, user.id),
       });
       console.log(`  ✓ profile saved for user #${updated.id}`);
       return updated;
@@ -260,7 +344,7 @@ export const resolvers = {
       const updated = await prisma.user.update({
         where: { id: user.id },
         // keep the original date if onboarding is somehow completed twice
-        data: { ...profileData(args.input), onboardedAt: user.onboardedAt ?? new Date() },
+        data: { ...profileData(args.input, user.id), onboardedAt: user.onboardedAt ?? new Date() },
       });
       console.log(`  ✓ onboarding completed for user #${updated.id}`);
       return updated;
@@ -272,5 +356,16 @@ export const resolvers = {
     // stored as a DATE, which Prisma returns as midnight UTC
     dateOfBirth: (user: User) => user.dateOfBirth?.toISOString().slice(0, 10) ?? null,
     onboarded: (user: User) => user.onboardedAt !== null,
+    schedule: async (user: User) => {
+      const rows = await prisma.scheduleDay.findMany({ where: { userId: user.id } });
+      const saved = new Map(rows.map((row) => [row.weekday, row.occasion]));
+      // every user should have all 7 rows; fall back to the default for any that are missing
+      return Object.fromEntries(
+        DAYS.map(([day, weekday]) => [
+          day,
+          saved.has(weekday) ? saved.get(weekday) : DEFAULT_SCHEDULE[day],
+        ]),
+      );
+    },
   },
 };

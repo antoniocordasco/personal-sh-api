@@ -27,10 +27,37 @@ model User {
   /// Calendar date only (no time or time zone)
   dateOfBirth DateTime?       @map("date_of_birth") @db.Date
 
+  /// Suggestion schedule: one row per day of the week (created with the user)
+  scheduleDays ScheduleDay[]
+
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
   onboardedAt DateTime? @map("onboarded_at")
 
   @@map("users")
+}
+
+/// One day of a user's suggestion schedule. Every user has 7 rows, one per weekday.
+model ScheduleDay {
+  userId   Int       @map("user_id")
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  weekday  Weekday
+  /// What the day is for; null = day off (no suggestions)
+  occasion Occasion?
+
+  @@id([userId, weekday])
+  @@map("schedule_days")
+}
+
+enum Weekday {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+
+  @@map("weekday")
 }
 
 enum Sex {
@@ -39,6 +66,13 @@ enum Sex {
   OTHER
 
   @@map("sex")
+}
+
+enum Occasion {
+  WORK
+  LEISURE
+
+  @@map("occasion")
 }
 
 enum ClothingStyle {
