@@ -4,6 +4,7 @@ import type { AuthUser } from './auth.js';
 import { config } from './config.js';
 import { prisma } from './db.js';
 import type { ClothingStyle, Occasion, Sex, User, Weekday } from './generated/prisma/client.js';
+import { ForecastUnavailableError, getTodayForecast } from './weather.js';
 
 export type Context = {
   user: AuthUser | null;
@@ -15,6 +16,12 @@ export const typeDefs = /* GraphQL */ `
     serverTime: String!
     "The logged-in user (created in the database on first call). Requires a valid Auth0 access token."
     me: User!
+    """
+    Today's weather forecast for a place (the phone's location). "Today" is in the place's own
+    time zone. Coordinates are rounded to about 1 km and not stored. Requires login.
+    Weather data by Open-Meteo.com (CC BY 4.0).
+    """
+    todayForecast(latitude: Float!, longitude: Float!): Forecast!
   }
 
   type Mutation {
@@ -22,6 +29,28 @@ export const typeDefs = /* GraphQL */ `
     updateProfile(input: ProfileInput!): User!
     "Saves the profile answers from onboarding (any subset, or none if skipped) and marks onboarding as done."
     completeOnboarding(input: ProfileInput!): User!
+  }
+
+  "Today's forecast, summarised for the whole day"
+  type Forecast {
+    "The day it's for, YYYY-MM-DD in the place's time zone"
+    date: String!
+    "IANA time zone, e.g. Europe/London"
+    timezone: String!
+    "WMO weather code"
+    weatherCode: Int!
+    "The weather code in words, e.g. Light rain"
+    conditions: String!
+    temperatureMinC: Float!
+    temperatureMaxC: Float!
+    feelsLikeMinC: Float!
+    feelsLikeMaxC: Float!
+    "Highest chance of rain or snow during the day, 0–100 (null where it isn't forecast)"
+    precipitationChance: Int
+    precipitationMm: Float!
+    windSpeedMaxKmh: Float!
+    "null where it isn't forecast"
+    uvIndexMax: Float
   }
 
   enum Sex {
@@ -316,6 +345,31 @@ export const resolvers = {
         `  ✓ returning user #${user.id} (${user.email ?? user.name ?? 'no profile info'})`,
       );
       return user;
+    },
+
+    todayForecast: async (
+      _parent: unknown,
+      args: { latitude: number; longitude: number },
+      ctx: Context,
+    ) => {
+      const auth = requireUser(ctx); // keeps this from being a free public proxy to Open-Meteo
+      const { latitude, longitude } = args;
+      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+        throw badInput('Latitude must be between -90 and 90', 'latitude');
+      }
+      if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+        throw badInput('Longitude must be between -180 and 180', 'longitude');
+      }
+      console.log(`  → todayForecast for ${auth.sub}`);
+      try {
+        return await getTodayForecast(latitude, longitude);
+      } catch (e) {
+        if (!(e instanceof ForecastUnavailableError)) throw e;
+        console.warn(`  ! ${e.message}`);
+        throw new GraphQLError('The weather forecast is unavailable right now', {
+          extensions: { code: 'FORECAST_UNAVAILABLE' },
+        });
+      }
     },
   },
 
