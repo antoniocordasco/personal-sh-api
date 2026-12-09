@@ -12,12 +12,7 @@ import {
   type User,
   type Weekday,
 } from './generated/prisma/client.js';
-import {
-  generateOutfits,
-  OLLAMA_MODEL,
-  SuggestionsUnavailableError,
-  type Outfit,
-} from './suggestions.js';
+import type { Outfit } from './suggestions.js';
 import { ForecastUnavailableError, getTodayForecast, type Forecast } from './weather.js';
 
 export type Context = {
@@ -37,25 +32,26 @@ export const typeDefs = /* GraphQL */ `
     """
     todayForecast(latitude: Float!, longitude: Float!): Forecast!
     """
-    Today's outfit suggestions, for the weather at a place (the phone's location) and the day's
-    occasion. The first call each day starts writing them and returns PENDING: call again every few
-    seconds until the status changes. Requires login.
+    Today's outfit suggestions. They're written by a job at 00:01 (server time, UK) for the weather
+    at the user's last known location (see updateLocation) and the day's occasion. Requires login.
     """
-    todaySuggestions(latitude: Float!, longitude: Float!): TodaySuggestions!
+    todaySuggestions: TodaySuggestions!
   }
 
   enum SuggestionStatus {
     "Today is a day off in the user's schedule: no suggestions"
     OFF
-    "Being written (takes a minute or two): ask again shortly"
+    "None for today: the user had no known location when the job ran (or joined after it)"
+    NONE
+    "The job is writing them right now (about 1½ minutes per user)"
     PENDING
     READY
-    "Writing them failed; asking again later retries"
+    "Writing them failed"
     FAILED
   }
 
   type TodaySuggestions {
-    "The day, YYYY-MM-DD in the place's time zone"
+    "The day, YYYY-MM-DD (server time, UK)"
     date: String!
     status: SuggestionStatus!
     "What today is for; null on a day off"
@@ -83,6 +79,11 @@ export const typeDefs = /* GraphQL */ `
     updateProfile(input: ProfileInput!): User!
     "Saves the profile answers from onboarding (any subset, or none if skipped) and marks onboarding as done."
     completeOnboarding(input: ProfileInput!): User!
+    """
+    Saves the phone's location, rounded to about 10 km. Only the latest is kept; the 00:01 job
+    uses it for the next day's weather. Returns true.
+    """
+    updateLocation(latitude: Float!, longitude: Float!): Boolean!
   }
 
   "Today's forecast, summarised for the whole day"
@@ -268,7 +269,7 @@ function parseIsoDate(value: string): Date | null {
 }
 
 /** Whole years between a date of birth and today (both as UTC calendar dates). */
-function ageOn(dateOfBirth: Date, today: Date): number {
+export function ageOn(dateOfBirth: Date, today: Date): number {
   const age = today.getUTCFullYear() - dateOfBirth.getUTCFullYear();
   const birthdayPassed =
     today.getUTCMonth() > dateOfBirth.getUTCMonth() ||
@@ -414,19 +415,23 @@ async function getOrCreateUser(auth: AuthUser): Promise<User> {
   return created;
 }
 
-// A day's suggestions are written again if the last try failed this long ago, or if they're
-// still PENDING after this long (e.g. the server restarted while writing them).
-const RETRY_FAILED_AFTER_MS = 10 * 60 * 1000;
-const PENDING_TIMEOUT_MS = 20 * 60 * 1000;
+/** Today's date, YYYY-MM-DD, in the server's time zone (TZ, Europe/London in docker-compose). */
+export function todayLocal(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+/** A YYYY-MM-DD date as Prisma stores a DATE column (midnight UTC). */
+export const dateColumn = (isoDate: string) => new Date(`${isoDate}T00:00:00Z`);
 
 /** The day of the week of a YYYY-MM-DD date. */
-function weekdayOf(isoDate: string): Weekday {
-  const sundayFirst = [7, 1, 2, 3, 4, 5, 6][new Date(`${isoDate}T00:00:00Z`).getUTCDay()];
-  return DAYS[sundayFirst - 1][1];
+export function weekdayOf(isoDate: string): Weekday {
+  const mondayFirst = (dateColumn(isoDate).getUTCDay() + 6) % 7;
+  return DAYS[mondayFirst][1];
 }
 
 /** The occasion for a day of the week (null = day off), falling back to the default schedule. */
-async function occasionOn(userId: number, weekday: Weekday): Promise<Occasion | null> {
+export async function occasionOn(userId: number, weekday: Weekday): Promise<Occasion | null> {
   const row = await prisma.scheduleDay.findUnique({
     where: { userId_weekday: { userId, weekday } },
   });
@@ -437,104 +442,31 @@ async function occasionOn(userId: number, weekday: Weekday): Promise<Occasion | 
 
 type TodaySuggestionsResult = {
   date: string;
-  status: 'OFF' | 'PENDING' | 'READY' | 'FAILED';
+  status: 'OFF' | 'NONE' | 'PENDING' | 'READY' | 'FAILED';
   occasion: Occasion | null;
   outfits: Outfit[];
 };
 
-function toResult(row: DailySuggestion, date: string): TodaySuggestionsResult {
-  return {
-    date,
-    status: row.status,
-    occasion: row.occasion,
-    outfits: row.status === 'READY' ? (row.outfits as Outfit[]) : [],
-  };
-}
-
-/** Whether a saved row should be written again rather than returned as it is. */
-function needsRewrite(row: DailySuggestion, occasion: Occasion): boolean {
-  const age = Date.now() - row.updatedAt.getTime();
-  if (row.occasion !== occasion) return true; // the user changed today's occasion
-  if (row.status === 'FAILED') return age > RETRY_FAILED_AFTER_MS;
-  if (row.status === 'PENDING') return age > PENDING_TIMEOUT_MS;
-  return false;
-}
-
-/**
- * Today's suggestions for a user: the saved ones, or a PENDING result while they're written in
- * the background. Only one request starts the writing, even if several arrive at once.
- */
-async function todaySuggestions(user: User, forecast: Forecast): Promise<TodaySuggestionsResult> {
-  const date = forecast.date;
+/** Today's suggestions for a user, as saved by the 00:01 job (this never starts writing them). */
+async function todaySuggestions(user: User): Promise<TodaySuggestionsResult> {
+  const date = todayLocal();
+  const row: DailySuggestion | null = await prisma.dailySuggestion.findUnique({
+    where: { userId_date: { userId: user.id, date: dateColumn(date) } },
+  });
+  if (row) {
+    return {
+      date,
+      status: row.status,
+      occasion: row.occasion,
+      outfits: row.status === 'READY' ? (row.outfits as Outfit[]) : [],
+    };
+  }
   const occasion = await occasionOn(user.id, weekdayOf(date));
-  if (!occasion) return { date, status: 'OFF', occasion: null, outfits: [] };
-
-  const key = { userId_date: { userId: user.id, date: new Date(`${date}T00:00:00Z`) } };
-  const existing = await prisma.dailySuggestion.findUnique({ where: key });
-
-  if (existing && !needsRewrite(existing, occasion)) return toResult(existing, date);
-
-  if (existing) {
-    // claim the row only if nobody else has touched it since we read it
-    const claimed = await prisma.dailySuggestion.updateMany({
-      where: { userId: user.id, date: key.userId_date.date, updatedAt: existing.updatedAt },
-      data: { status: 'PENDING', occasion, outfits: Prisma.DbNull, error: null },
-    });
-    if (claimed.count === 0) {
-      return toResult((await prisma.dailySuggestion.findUnique({ where: key }))!, date);
-    }
-  } else {
-    try {
-      await prisma.dailySuggestion.create({
-        data: { userId: user.id, date: key.userId_date.date, occasion },
-      });
-    } catch (e) {
-      // another request created it first: return theirs
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
-        return toResult((await prisma.dailySuggestion.findUnique({ where: key }))!, date);
-      }
-      throw e;
-    }
-  }
-
-  console.log(`  … writing ${date} suggestions for user #${user.id}`);
-  void writeSuggestions(user, forecast, occasion, key);
-  return { date, status: 'PENDING', occasion, outfits: [] };
+  return { date, status: occasion ? 'NONE' : 'OFF', occasion, outfits: [] };
 }
 
-/** Runs in the background: asks the model for outfits and saves the result. */
-async function writeSuggestions(
-  user: User,
-  forecast: Forecast,
-  occasion: Occasion,
-  key: { userId_date: { userId: number; date: Date } },
-): Promise<void> {
-  const profile = {
-    sex: user.sex,
-    age: user.dateOfBirth ? ageOn(user.dateOfBirth, new Date()) : null,
-    heightCm: user.heightCm,
-    weightKg: user.weightKg,
-    styles: user.styles,
-  };
-  try {
-    const outfits = await generateOutfits(occasion, forecast, profile);
-    // only if the row is still waiting for these (the occasion may have changed meanwhile)
-    await prisma.dailySuggestion.updateMany({
-      where: { ...key.userId_date, occasion, status: 'PENDING' },
-      data: { status: 'READY', outfits, model: OLLAMA_MODEL, error: null },
-    });
-  } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    if (!(e instanceof SuggestionsUnavailableError)) console.error(e);
-    console.warn(`  ! suggestions for user #${user.id} failed: ${message}`);
-    await prisma.dailySuggestion
-      .updateMany({
-        where: { ...key.userId_date, occasion, status: 'PENDING' },
-        data: { status: 'FAILED', error: message.slice(0, 1000) },
-      })
-      .catch((err: unknown) => console.error('  ! could not save the failure', err));
-  }
-}
+/** Rounds a coordinate to 1 decimal place (about 10 km): enough for the weather. */
+const round1 = (n: number) => Math.round(n * 10) / 10;
 
 export const resolvers = {
   Query: {
@@ -564,21 +496,32 @@ export const resolvers = {
       return forecastOrThrow(args.latitude, args.longitude);
     },
 
-    todaySuggestions: async (
+    todaySuggestions: async (_parent: unknown, _args: unknown, ctx: Context) => {
+      const auth = requireUser(ctx);
+      console.log(`  → todaySuggestions for ${auth.sub}`);
+      return todaySuggestions(await getOrCreateUser(auth));
+    },
+  },
+
+  Mutation: {
+    updateLocation: async (
       _parent: unknown,
       args: { latitude: number; longitude: number },
       ctx: Context,
     ) => {
       const auth = requireUser(ctx);
       validateCoordinates(args.latitude, args.longitude);
-      console.log(`  → todaySuggestions for ${auth.sub}`);
-      const forecast = await forecastOrThrow(args.latitude, args.longitude);
       const user = await getOrCreateUser(auth);
-      return todaySuggestions(user, forecast);
+      const location = { latitude: round1(args.latitude), longitude: round1(args.longitude) };
+      await prisma.userLocation.upsert({
+        where: { userId: user.id },
+        create: { userId: user.id, ...location },
+        update: location,
+      });
+      console.log(`  ✓ location saved for user #${user.id}`);
+      return true;
     },
-  },
 
-  Mutation: {
     updateProfile: async (_parent: unknown, args: { input: ProfileInput }, ctx: Context) => {
       const auth = requireUser(ctx);
       console.log(`  → updateProfile for ${auth.sub}`);

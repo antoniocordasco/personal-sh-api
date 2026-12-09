@@ -29,7 +29,9 @@ model User {
 
   /// Suggestion schedule: one row per day of the week (created with the user)
   scheduleDays ScheduleDay[]
-  /// Outfit suggestions, one row per day the user opened the app on a day that isn't off
+  /// The phone's last known location, used by the 00:01 suggestions job
+  location         UserLocation?
+  /// Outfit suggestions written by the 00:01 job, one row per day
   dailySuggestions DailySuggestion[]
 
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
@@ -50,11 +52,23 @@ model ScheduleDay {
   @@map("schedule_days")
 }
 
+/// The phone's last known location (one row per user, replaced each time the app sends it).
+model UserLocation {
+  userId    Int      @id @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Rounded to 1 decimal place (about 10 km): enough for the weather
+  latitude  Float
+  longitude Float
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("user_locations")
+}
+
 /// One user's outfit suggestions for one day, written by the local language model.
 model DailySuggestion {
   userId   Int              @map("user_id")
   user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
-  /// The day, in the user's own time zone (from the forecast)
+  /// The day (server time, UK)
   date     DateTime         @db.Date
   /// The occasion the suggestions were written for
   occasion Occasion
