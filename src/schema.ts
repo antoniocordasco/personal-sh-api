@@ -3,8 +3,17 @@ import { GraphQLError } from 'graphql';
 import type { AuthUser } from './auth.js';
 import { config } from './config.js';
 import { prisma } from './db.js';
-import type { ClothingStyle, Occasion, Sex, User, Weekday } from './generated/prisma/client.js';
-import { ForecastUnavailableError, getTodayForecast } from './weather.js';
+import {
+  Prisma,
+  type ClothingStyle,
+  type DailySuggestion,
+  type Occasion,
+  type Sex,
+  type User,
+  type Weekday,
+} from './generated/prisma/client.js';
+import type { Outfit } from './suggestions.js';
+import { ForecastUnavailableError, getTodayForecast, type Forecast } from './weather.js';
 
 export type Context = {
   user: AuthUser | null;
@@ -22,6 +31,47 @@ export const typeDefs = /* GraphQL */ `
     Weather data by Open-Meteo.com (CC BY 4.0).
     """
     todayForecast(latitude: Float!, longitude: Float!): Forecast!
+    """
+    Today's outfit suggestions. They're written by a job at 00:01 (server time, UK) for the weather
+    at the user's last known location (see updateLocation) and the day's occasion. Requires login.
+    """
+    todaySuggestions: TodaySuggestions!
+  }
+
+  enum SuggestionStatus {
+    "Today is a day off in the user's schedule: no suggestions"
+    OFF
+    "None for today: the user had no known location when the job ran (or joined after it)"
+    NONE
+    "The job is writing them right now (about 1½ minutes per user)"
+    PENDING
+    READY
+    "Writing them failed"
+    FAILED
+  }
+
+  type TodaySuggestions {
+    "The day, YYYY-MM-DD (server time, UK)"
+    date: String!
+    status: SuggestionStatus!
+    "What today is for; null on a day off"
+    occasion: Occasion
+    "Empty unless the status is READY"
+    outfits: [Outfit!]!
+  }
+
+  type Outfit {
+    title: String!
+    top: String!
+    "Trousers, a skirt, or a dress"
+    bottom: String!
+    footwear: String!
+    "Coat or jacket, or None"
+    outerwear: String!
+    "Accessories such as an umbrella or sunglasses, or None"
+    extras: String!
+    "Why it suits the day"
+    reason: String!
   }
 
   type Mutation {
@@ -29,6 +79,11 @@ export const typeDefs = /* GraphQL */ `
     updateProfile(input: ProfileInput!): User!
     "Saves the profile answers from onboarding (any subset, or none if skipped) and marks onboarding as done."
     completeOnboarding(input: ProfileInput!): User!
+    """
+    Saves the phone's location, rounded to about 10 km. Only the latest is kept; the 00:01 job
+    uses it for the next day's weather. Returns true.
+    """
+    updateLocation(latitude: Float!, longitude: Float!): Boolean!
   }
 
   "Today's forecast, summarised for the whole day"
@@ -214,7 +269,7 @@ function parseIsoDate(value: string): Date | null {
 }
 
 /** Whole years between a date of birth and today (both as UTC calendar dates). */
-function ageOn(dateOfBirth: Date, today: Date): number {
+export function ageOn(dateOfBirth: Date, today: Date): number {
   const age = today.getUTCFullYear() - dateOfBirth.getUTCFullYear();
   const birthdayPassed =
     today.getUTCMonth() > dateOfBirth.getUTCMonth() ||
@@ -260,6 +315,29 @@ function validateProfile(input: ProfileInput): void {
     }
   }
   if (input.dateOfBirth != null) parseDateOfBirth(input.dateOfBirth);
+}
+
+/** Throws BAD_USER_INPUT unless the coordinates are a real place. */
+function validateCoordinates(latitude: number, longitude: number): void {
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw badInput('Latitude must be between -90 and 90', 'latitude');
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw badInput('Longitude must be between -180 and 180', 'longitude');
+  }
+}
+
+/** Today's forecast, or a FORECAST_UNAVAILABLE error. */
+async function forecastOrThrow(latitude: number, longitude: number): Promise<Forecast> {
+  try {
+    return await getTodayForecast(latitude, longitude);
+  } catch (e) {
+    if (!(e instanceof ForecastUnavailableError)) throw e;
+    console.warn(`  ! ${e.message}`);
+    throw new GraphQLError('The weather forecast is unavailable right now', {
+      extensions: { code: 'FORECAST_UNAVAILABLE' },
+    });
+  }
 }
 
 function requireUser(ctx: Context): AuthUser {
@@ -315,20 +393,80 @@ async function getOrCreateUser(auth: AuthUser): Promise<User> {
   }
 
   const profile = await fetchAuth0Profile(auth.token);
-  const created = await prisma.user.upsert({
-    // upsert, not create: two simultaneous first requests must not fail on the unique auth0Id
-    where: { auth0Id: auth.sub },
-    update: {},
-    create: {
-      auth0Id: auth.sub,
-      email: profile.email ?? null,
-      name: profile.name ?? null,
-      scheduleDays: { create: defaultScheduleRows() },
-    },
-  });
+  let created: User;
+  try {
+    created = await prisma.user.create({
+      data: {
+        auth0Id: auth.sub,
+        email: profile.email ?? null,
+        name: profile.name ?? null,
+        scheduleDays: { create: defaultScheduleRows() },
+      },
+    });
+  } catch (e) {
+    // two simultaneous first requests: the other one created the row, so use theirs.
+    // (Prisma's upsert doesn't prevent this: with a nested create it isn't a single statement.)
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+      return prisma.user.findUniqueOrThrow({ where: { auth0Id: auth.sub } });
+    }
+    throw e;
+  }
   console.log(`  + created user #${created.id} for ${auth.sub}`);
   return created;
 }
+
+/** Today's date, YYYY-MM-DD, in the server's time zone (TZ, Europe/London in docker-compose). */
+export function todayLocal(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+/** A YYYY-MM-DD date as Prisma stores a DATE column (midnight UTC). */
+export const dateColumn = (isoDate: string) => new Date(`${isoDate}T00:00:00Z`);
+
+/** The day of the week of a YYYY-MM-DD date. */
+export function weekdayOf(isoDate: string): Weekday {
+  const mondayFirst = (dateColumn(isoDate).getUTCDay() + 6) % 7;
+  return DAYS[mondayFirst][1];
+}
+
+/** The occasion for a day of the week (null = day off), falling back to the default schedule. */
+export async function occasionOn(userId: number, weekday: Weekday): Promise<Occasion | null> {
+  const row = await prisma.scheduleDay.findUnique({
+    where: { userId_weekday: { userId, weekday } },
+  });
+  if (row) return row.occasion;
+  const day = DAYS.find(([, w]) => w === weekday)![0];
+  return DEFAULT_SCHEDULE[day];
+}
+
+type TodaySuggestionsResult = {
+  date: string;
+  status: 'OFF' | 'NONE' | 'PENDING' | 'READY' | 'FAILED';
+  occasion: Occasion | null;
+  outfits: Outfit[];
+};
+
+/** Today's suggestions for a user, as saved by the 00:01 job (this never starts writing them). */
+async function todaySuggestions(user: User): Promise<TodaySuggestionsResult> {
+  const date = todayLocal();
+  const row: DailySuggestion | null = await prisma.dailySuggestion.findUnique({
+    where: { userId_date: { userId: user.id, date: dateColumn(date) } },
+  });
+  if (row) {
+    return {
+      date,
+      status: row.status,
+      occasion: row.occasion,
+      outfits: row.status === 'READY' ? (row.outfits as Outfit[]) : [],
+    };
+  }
+  const occasion = await occasionOn(user.id, weekdayOf(date));
+  return { date, status: occasion ? 'NONE' : 'OFF', occasion, outfits: [] };
+}
+
+/** Rounds a coordinate to 1 decimal place (about 10 km): enough for the weather. */
+const round1 = (n: number) => Math.round(n * 10) / 10;
 
 export const resolvers = {
   Query: {
@@ -353,27 +491,37 @@ export const resolvers = {
       ctx: Context,
     ) => {
       const auth = requireUser(ctx); // keeps this from being a free public proxy to Open-Meteo
-      const { latitude, longitude } = args;
-      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
-        throw badInput('Latitude must be between -90 and 90', 'latitude');
-      }
-      if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-        throw badInput('Longitude must be between -180 and 180', 'longitude');
-      }
+      validateCoordinates(args.latitude, args.longitude);
       console.log(`  → todayForecast for ${auth.sub}`);
-      try {
-        return await getTodayForecast(latitude, longitude);
-      } catch (e) {
-        if (!(e instanceof ForecastUnavailableError)) throw e;
-        console.warn(`  ! ${e.message}`);
-        throw new GraphQLError('The weather forecast is unavailable right now', {
-          extensions: { code: 'FORECAST_UNAVAILABLE' },
-        });
-      }
+      return forecastOrThrow(args.latitude, args.longitude);
+    },
+
+    todaySuggestions: async (_parent: unknown, _args: unknown, ctx: Context) => {
+      const auth = requireUser(ctx);
+      console.log(`  → todaySuggestions for ${auth.sub}`);
+      return todaySuggestions(await getOrCreateUser(auth));
     },
   },
 
   Mutation: {
+    updateLocation: async (
+      _parent: unknown,
+      args: { latitude: number; longitude: number },
+      ctx: Context,
+    ) => {
+      const auth = requireUser(ctx);
+      validateCoordinates(args.latitude, args.longitude);
+      const user = await getOrCreateUser(auth);
+      const location = { latitude: round1(args.latitude), longitude: round1(args.longitude) };
+      await prisma.userLocation.upsert({
+        where: { userId: user.id },
+        create: { userId: user.id, ...location },
+        update: location,
+      });
+      console.log(`  ✓ location saved for user #${user.id}`);
+      return true;
+    },
+
     updateProfile: async (_parent: unknown, args: { input: ProfileInput }, ctx: Context) => {
       const auth = requireUser(ctx);
       console.log(`  → updateProfile for ${auth.sub}`);

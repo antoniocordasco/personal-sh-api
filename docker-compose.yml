@@ -29,12 +29,29 @@ services:
         condition: service_healthy
     environment:
       PORT: 4000
+      # "today" for the daily suggestions is the date in this time zone
+      TZ: Europe/London
       HOST: 0.0.0.0
       AUTH0_DOMAIN: ${AUTH0_DOMAIN:?set AUTH0_DOMAIN in .env}
       AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:?set AUTH0_AUDIENCE in .env}
       DATABASE_URL: postgresql://personal_sh:${POSTGRES_PASSWORD}@db:5432/personal_sh?schema=public
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
     ports:
       - '4000:4000'
 
+  # Local language model for the outfit suggestions (CPU only). Not published on any port:
+  # only the api container can reach it. The api downloads the model on first start.
+  ollama:
+    image: ollama/ollama:0.40.21
+    restart: unless-stopped
+    environment:
+      # free the model's memory after 10 minutes without requests
+      OLLAMA_KEEP_ALIVE: 10m
+      OLLAMA_NUM_PARALLEL: 1
+    volumes:
+      - ollama:/root/.ollama
+
 volumes:
   pgdata:
+  ollama:

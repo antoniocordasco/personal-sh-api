@@ -83,6 +83,17 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export class ForecastUnavailableError extends Error {}
 
+/** Today's date, YYYY-MM-DD, in an IANA time zone such as "Europe/London". */
+export function todayIn(timeZone: string, now = new Date()): string {
+  // en-CA formats dates as YYYY-MM-DD
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
 /** Today's forecast for a place. Throws ForecastUnavailableError if Open-Meteo can't be used. */
 export async function getTodayForecast(latitude: number, longitude: number): Promise<Forecast> {
   const lat = round2(latitude);
@@ -90,7 +101,14 @@ export async function getTodayForecast(latitude: number, longitude: number): Pro
   const key = `${lat},${lon}`;
 
   const cached = cache.get(key);
-  if (cached && cached.expires > Date.now()) return cached.forecast;
+  // also check the day: a forecast cached at 23:30 is yesterday's by 00:01
+  if (
+    cached &&
+    cached.expires > Date.now() &&
+    cached.forecast.date === todayIn(cached.forecast.timezone)
+  ) {
+    return cached.forecast;
+  }
 
   const forecast = await fetchForecast(lat, lon);
   cache.delete(key); // re-insert so the Map's order is oldest first
