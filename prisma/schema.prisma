@@ -29,6 +29,8 @@ model User {
 
   /// Suggestion schedule: one row per day of the week (created with the user)
   scheduleDays ScheduleDay[]
+  /// Outfit suggestions, one row per day the user opened the app on a day that isn't off
+  dailySuggestions DailySuggestion[]
 
   /// When the user finished (or skipped) onboarding; null = show onboarding after login
   onboardedAt DateTime? @map("onboarded_at")
@@ -46,6 +48,36 @@ model ScheduleDay {
 
   @@id([userId, weekday])
   @@map("schedule_days")
+}
+
+/// One user's outfit suggestions for one day, written by the local language model.
+model DailySuggestion {
+  userId   Int              @map("user_id")
+  user     User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The day, in the user's own time zone (from the forecast)
+  date     DateTime         @db.Date
+  /// The occasion the suggestions were written for
+  occasion Occasion
+  status   SuggestionStatus @default(PENDING)
+  /// The outfits once ready: [{ title, top, bottom, footwear, outerwear, extras, reason }]
+  outfits  Json?
+  /// The model that wrote them, e.g. "llama3.2:3b"
+  model    String?
+  /// Why generation failed (for the server logs; not shown to the user)
+  error    String?
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@id([userId, date])
+  @@map("daily_suggestions")
+}
+
+enum SuggestionStatus {
+  PENDING
+  READY
+  FAILED
+
+  @@map("suggestion_status")
 }
 
 enum Weekday {

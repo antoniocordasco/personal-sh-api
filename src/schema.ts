@@ -3,8 +3,22 @@ import { GraphQLError } from 'graphql';
 import type { AuthUser } from './auth.js';
 import { config } from './config.js';
 import { prisma } from './db.js';
-import type { ClothingStyle, Occasion, Sex, User, Weekday } from './generated/prisma/client.js';
-import { ForecastUnavailableError, getTodayForecast } from './weather.js';
+import {
+  Prisma,
+  type ClothingStyle,
+  type DailySuggestion,
+  type Occasion,
+  type Sex,
+  type User,
+  type Weekday,
+} from './generated/prisma/client.js';
+import {
+  generateOutfits,
+  OLLAMA_MODEL,
+  SuggestionsUnavailableError,
+  type Outfit,
+} from './suggestions.js';
+import { ForecastUnavailableError, getTodayForecast, type Forecast } from './weather.js';
 
 export type Context = {
   user: AuthUser | null;
@@ -22,6 +36,46 @@ export const typeDefs = /* GraphQL */ `
     Weather data by Open-Meteo.com (CC BY 4.0).
     """
     todayForecast(latitude: Float!, longitude: Float!): Forecast!
+    """
+    Today's outfit suggestions, for the weather at a place (the phone's location) and the day's
+    occasion. The first call each day starts writing them and returns PENDING: call again every few
+    seconds until the status changes. Requires login.
+    """
+    todaySuggestions(latitude: Float!, longitude: Float!): TodaySuggestions!
+  }
+
+  enum SuggestionStatus {
+    "Today is a day off in the user's schedule: no suggestions"
+    OFF
+    "Being written (takes a minute or two): ask again shortly"
+    PENDING
+    READY
+    "Writing them failed; asking again later retries"
+    FAILED
+  }
+
+  type TodaySuggestions {
+    "The day, YYYY-MM-DD in the place's time zone"
+    date: String!
+    status: SuggestionStatus!
+    "What today is for; null on a day off"
+    occasion: Occasion
+    "Empty unless the status is READY"
+    outfits: [Outfit!]!
+  }
+
+  type Outfit {
+    title: String!
+    top: String!
+    "Trousers, a skirt, or a dress"
+    bottom: String!
+    footwear: String!
+    "Coat or jacket, or None"
+    outerwear: String!
+    "Accessories such as an umbrella or sunglasses, or None"
+    extras: String!
+    "Why it suits the day"
+    reason: String!
   }
 
   type Mutation {
@@ -262,6 +316,29 @@ function validateProfile(input: ProfileInput): void {
   if (input.dateOfBirth != null) parseDateOfBirth(input.dateOfBirth);
 }
 
+/** Throws BAD_USER_INPUT unless the coordinates are a real place. */
+function validateCoordinates(latitude: number, longitude: number): void {
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw badInput('Latitude must be between -90 and 90', 'latitude');
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw badInput('Longitude must be between -180 and 180', 'longitude');
+  }
+}
+
+/** Today's forecast, or a FORECAST_UNAVAILABLE error. */
+async function forecastOrThrow(latitude: number, longitude: number): Promise<Forecast> {
+  try {
+    return await getTodayForecast(latitude, longitude);
+  } catch (e) {
+    if (!(e instanceof ForecastUnavailableError)) throw e;
+    console.warn(`  ! ${e.message}`);
+    throw new GraphQLError('The weather forecast is unavailable right now', {
+      extensions: { code: 'FORECAST_UNAVAILABLE' },
+    });
+  }
+}
+
 function requireUser(ctx: Context): AuthUser {
   if (!ctx.user) {
     console.log('  ✗ rejected: not logged in');
@@ -315,19 +392,148 @@ async function getOrCreateUser(auth: AuthUser): Promise<User> {
   }
 
   const profile = await fetchAuth0Profile(auth.token);
-  const created = await prisma.user.upsert({
-    // upsert, not create: two simultaneous first requests must not fail on the unique auth0Id
-    where: { auth0Id: auth.sub },
-    update: {},
-    create: {
-      auth0Id: auth.sub,
-      email: profile.email ?? null,
-      name: profile.name ?? null,
-      scheduleDays: { create: defaultScheduleRows() },
-    },
-  });
+  let created: User;
+  try {
+    created = await prisma.user.create({
+      data: {
+        auth0Id: auth.sub,
+        email: profile.email ?? null,
+        name: profile.name ?? null,
+        scheduleDays: { create: defaultScheduleRows() },
+      },
+    });
+  } catch (e) {
+    // two simultaneous first requests: the other one created the row, so use theirs.
+    // (Prisma's upsert doesn't prevent this: with a nested create it isn't a single statement.)
+    if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+      return prisma.user.findUniqueOrThrow({ where: { auth0Id: auth.sub } });
+    }
+    throw e;
+  }
   console.log(`  + created user #${created.id} for ${auth.sub}`);
   return created;
+}
+
+// A day's suggestions are written again if the last try failed this long ago, or if they're
+// still PENDING after this long (e.g. the server restarted while writing them).
+const RETRY_FAILED_AFTER_MS = 10 * 60 * 1000;
+const PENDING_TIMEOUT_MS = 20 * 60 * 1000;
+
+/** The day of the week of a YYYY-MM-DD date. */
+function weekdayOf(isoDate: string): Weekday {
+  const sundayFirst = [7, 1, 2, 3, 4, 5, 6][new Date(`${isoDate}T00:00:00Z`).getUTCDay()];
+  return DAYS[sundayFirst - 1][1];
+}
+
+/** The occasion for a day of the week (null = day off), falling back to the default schedule. */
+async function occasionOn(userId: number, weekday: Weekday): Promise<Occasion | null> {
+  const row = await prisma.scheduleDay.findUnique({
+    where: { userId_weekday: { userId, weekday } },
+  });
+  if (row) return row.occasion;
+  const day = DAYS.find(([, w]) => w === weekday)![0];
+  return DEFAULT_SCHEDULE[day];
+}
+
+type TodaySuggestionsResult = {
+  date: string;
+  status: 'OFF' | 'PENDING' | 'READY' | 'FAILED';
+  occasion: Occasion | null;
+  outfits: Outfit[];
+};
+
+function toResult(row: DailySuggestion, date: string): TodaySuggestionsResult {
+  return {
+    date,
+    status: row.status,
+    occasion: row.occasion,
+    outfits: row.status === 'READY' ? (row.outfits as Outfit[]) : [],
+  };
+}
+
+/** Whether a saved row should be written again rather than returned as it is. */
+function needsRewrite(row: DailySuggestion, occasion: Occasion): boolean {
+  const age = Date.now() - row.updatedAt.getTime();
+  if (row.occasion !== occasion) return true; // the user changed today's occasion
+  if (row.status === 'FAILED') return age > RETRY_FAILED_AFTER_MS;
+  if (row.status === 'PENDING') return age > PENDING_TIMEOUT_MS;
+  return false;
+}
+
+/**
+ * Today's suggestions for a user: the saved ones, or a PENDING result while they're written in
+ * the background. Only one request starts the writing, even if several arrive at once.
+ */
+async function todaySuggestions(user: User, forecast: Forecast): Promise<TodaySuggestionsResult> {
+  const date = forecast.date;
+  const occasion = await occasionOn(user.id, weekdayOf(date));
+  if (!occasion) return { date, status: 'OFF', occasion: null, outfits: [] };
+
+  const key = { userId_date: { userId: user.id, date: new Date(`${date}T00:00:00Z`) } };
+  const existing = await prisma.dailySuggestion.findUnique({ where: key });
+
+  if (existing && !needsRewrite(existing, occasion)) return toResult(existing, date);
+
+  if (existing) {
+    // claim the row only if nobody else has touched it since we read it
+    const claimed = await prisma.dailySuggestion.updateMany({
+      where: { userId: user.id, date: key.userId_date.date, updatedAt: existing.updatedAt },
+      data: { status: 'PENDING', occasion, outfits: Prisma.DbNull, error: null },
+    });
+    if (claimed.count === 0) {
+      return toResult((await prisma.dailySuggestion.findUnique({ where: key }))!, date);
+    }
+  } else {
+    try {
+      await prisma.dailySuggestion.create({
+        data: { userId: user.id, date: key.userId_date.date, occasion },
+      });
+    } catch (e) {
+      // another request created it first: return theirs
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') {
+        return toResult((await prisma.dailySuggestion.findUnique({ where: key }))!, date);
+      }
+      throw e;
+    }
+  }
+
+  console.log(`  … writing ${date} suggestions for user #${user.id}`);
+  void writeSuggestions(user, forecast, occasion, key);
+  return { date, status: 'PENDING', occasion, outfits: [] };
+}
+
+/** Runs in the background: asks the model for outfits and saves the result. */
+async function writeSuggestions(
+  user: User,
+  forecast: Forecast,
+  occasion: Occasion,
+  key: { userId_date: { userId: number; date: Date } },
+): Promise<void> {
+  const profile = {
+    sex: user.sex,
+    age: user.dateOfBirth ? ageOn(user.dateOfBirth, new Date()) : null,
+    heightCm: user.heightCm,
+    weightKg: user.weightKg,
+    styles: user.styles,
+  };
+  try {
+    const outfits = await generateOutfits(occasion, forecast, profile);
+    // only if the row is still waiting for these (the occasion may have changed meanwhile)
+    await prisma.dailySuggestion.updateMany({
+      where: { ...key.userId_date, occasion, status: 'PENDING' },
+      data: { status: 'READY', outfits, model: OLLAMA_MODEL, error: null },
+    });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (!(e instanceof SuggestionsUnavailableError)) console.error(e);
+    console.warn(`  ! suggestions for user #${user.id} failed: ${message}`);
+    await prisma.dailySuggestion
+      .updateMany({
+        where: { ...key.userId_date, occasion, status: 'PENDING' },
+        data: { status: 'FAILED', error: message.slice(0, 1000) },
+      })
+      .catch((err: unknown) => console.error('  ! could not save the failure', err));
+  }
 }
 
 export const resolvers = {
@@ -353,23 +559,22 @@ export const resolvers = {
       ctx: Context,
     ) => {
       const auth = requireUser(ctx); // keeps this from being a free public proxy to Open-Meteo
-      const { latitude, longitude } = args;
-      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
-        throw badInput('Latitude must be between -90 and 90', 'latitude');
-      }
-      if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
-        throw badInput('Longitude must be between -180 and 180', 'longitude');
-      }
+      validateCoordinates(args.latitude, args.longitude);
       console.log(`  → todayForecast for ${auth.sub}`);
-      try {
-        return await getTodayForecast(latitude, longitude);
-      } catch (e) {
-        if (!(e instanceof ForecastUnavailableError)) throw e;
-        console.warn(`  ! ${e.message}`);
-        throw new GraphQLError('The weather forecast is unavailable right now', {
-          extensions: { code: 'FORECAST_UNAVAILABLE' },
-        });
-      }
+      return forecastOrThrow(args.latitude, args.longitude);
+    },
+
+    todaySuggestions: async (
+      _parent: unknown,
+      args: { latitude: number; longitude: number },
+      ctx: Context,
+    ) => {
+      const auth = requireUser(ctx);
+      validateCoordinates(args.latitude, args.longitude);
+      console.log(`  → todaySuggestions for ${auth.sub}`);
+      const forecast = await forecastOrThrow(args.latitude, args.longitude);
+      const user = await getOrCreateUser(auth);
+      return todaySuggestions(user, forecast);
     },
   },
 
