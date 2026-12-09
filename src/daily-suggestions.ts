@@ -1,6 +1,8 @@
-// The daily job: at 00:01 (server time) write every user's outfit suggestions for the day, for the
-// weather at their last known location. Users without a known location get none that day.
+// The daily job: write every user's outfit suggestions for the day, for the weather at their last
+// known location. Users without a known location get none that day.
 //
+// It's run at 00:01 UK time by cron on the server (installed by scripts/deploy.sh), which calls
+// `npm run suggestions:now` (src/run-daily-suggestions.ts) inside the api container.
 // The model runs on the CPU, about 1½ minutes per user, so users are done one after another.
 
 import { prisma } from './db.js';
@@ -8,8 +10,6 @@ import { Prisma, type User, type UserLocation } from './generated/prisma/client.
 import { ageOn, dateColumn, occasionOn, todayLocal, weekdayOf } from './schema.js';
 import { generateOutfits, OLLAMA_MODEL } from './suggestions.js';
 import { getTodayForecast } from './weather.js';
-
-const RUN_AT = { hour: 0, minute: 1 };
 
 type Outcome = 'written' | 'failed' | 'day off' | 'already done';
 
@@ -97,31 +97,11 @@ async function writeForUser(user: User, location: UserLocation, date: string): P
   }
 }
 
-/** Milliseconds until the next 00:01 in the server's time zone. */
-export function msUntilNextRun(now = new Date()): number {
-  const next = new Date(now);
-  next.setHours(RUN_AT.hour, RUN_AT.minute, 0, 0);
-  if (next <= now) {
-    next.setDate(next.getDate() + 1);
-    next.setHours(RUN_AT.hour, RUN_AT.minute, 0, 0); // again, in case the clocks changed
-  }
-  return next.getTime() - now.getTime();
-}
-
-function scheduleNextRun(): void {
-  const ms = msUntilNextRun();
-  console.log(`Daily suggestions: next run at ${new Date(Date.now() + ms).toString()}`);
-  setTimeout(() => {
-    void writeDailySuggestions().finally(scheduleNextRun);
-  }, ms);
-}
-
 /**
- * Called once when the server starts: schedules the 00:01 job, and catches up on today in case
- * the server was down at 00:01 (or restarted while the job was running).
+ * Called once when the server starts: catches up on today in case the server was down at 00:01
+ * (or restarted while the job was running).
  */
-export async function startDailySuggestions(): Promise<void> {
-  scheduleNextRun();
+export async function catchUpDailySuggestions(): Promise<void> {
   // anything still PENDING was being written when the server stopped
   const interrupted = await prisma.dailySuggestion.updateMany({
     where: { status: 'PENDING' },

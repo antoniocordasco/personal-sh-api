@@ -29,7 +29,7 @@ services:
         condition: service_healthy
     environment:
       PORT: 4000
-      # the daily suggestions job runs at 00:01 in this time zone
+      # "today" for the daily suggestions is the date in this time zone
       TZ: Europe/London
       HOST: 0.0.0.0
       AUTH0_DOMAIN: ${AUTH0_DOMAIN:?set AUTH0_DOMAIN in .env}
