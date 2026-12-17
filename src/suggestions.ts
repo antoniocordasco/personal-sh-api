@@ -190,16 +190,34 @@ export function generateOutfits(
   return run;
 }
 
+/**
+ * Reads Ollama's streamed reply: one JSON object per line. Streaming matters because Node's fetch
+ * gives up on a request whose reply hasn't started after 5 minutes (and slow steps, like
+ * downloading the model, take longer than that); with streaming, Ollama replies straight away.
+ */
+async function* ollamaLines(res: Response): AsyncGenerator<Record<string, unknown>> {
+  if (!res.body) return;
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for await (const chunk of res.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop()!;
+    for (const line of lines) if (line.trim()) yield JSON.parse(line) as Record<string, unknown>;
+  }
+  if (buffer.trim()) yield JSON.parse(buffer) as Record<string, unknown>;
+}
+
 async function callOllama(prompt: string): Promise<Outfit[]> {
   const started = Date.now();
-  let res: Response;
+  let content = '';
   try {
-    res = await fetch(`${OLLAMA_URL}/api/chat`, {
+    const res = await fetch(`${OLLAMA_URL}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         model: OLLAMA_MODEL,
-        stream: false,
+        stream: true,
         format: RESPONSE_FORMAT,
         options: { temperature: 0.8 },
         messages: [
@@ -209,14 +227,19 @@ async function callOllama(prompt: string): Promise<Outfit[]> {
       }),
       signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
     });
+    if (!res.ok) {
+      throw new SuggestionsUnavailableError(`Ollama returned ${res.status}: ${await res.text()}`);
+    }
+    for await (const part of ollamaLines(res)) {
+      if (typeof part.error === 'string') throw new SuggestionsUnavailableError(part.error);
+      const message = part.message as { content?: string } | undefined;
+      content += message?.content ?? '';
+    }
   } catch (e) {
+    if (e instanceof SuggestionsUnavailableError) throw e;
     throw new SuggestionsUnavailableError(`Ollama request failed: ${String(e)}`);
   }
-  if (!res.ok) {
-    throw new SuggestionsUnavailableError(`Ollama returned ${res.status}: ${await res.text()}`);
-  }
-  const body = (await res.json()) as { message?: { content?: string } };
-  const outfits = parseOutfits(body.message?.content ?? '');
+  const outfits = parseOutfits(content);
   console.log(
     `  ✓ ${outfits.length} outfits from ${OLLAMA_MODEL} in ${Math.round((Date.now() - started) / 1000)}s`,
   );
@@ -229,16 +252,36 @@ export async function ensureModel(): Promise<void> {
     const tags = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(5000) });
     const { models = [] } = (await tags.json()) as { models?: { name: string }[] };
     if (models.some((m) => m.name === OLLAMA_MODEL)) return;
-
-    console.log(`Downloading ${OLLAMA_MODEL} into Ollama (first start only)…`);
-    const pull = await fetch(`${OLLAMA_URL}/api/pull`, {
-      method: 'POST',
-      body: JSON.stringify({ model: OLLAMA_MODEL, stream: false }),
-    });
-    console.log(
-      pull.ok ? `✓ ${OLLAMA_MODEL} ready` : `! pulling ${OLLAMA_MODEL} failed: ${pull.status}`,
-    );
   } catch (e) {
     console.warn(`! Ollama not reachable at ${OLLAMA_URL}: ${String(e)}`);
+    return;
+  }
+
+  console.log(`Downloading ${OLLAMA_MODEL} into Ollama (first start only)…`);
+  try {
+    const res = await fetch(`${OLLAMA_URL}/api/pull`, {
+      method: 'POST',
+      body: JSON.stringify({ model: OLLAMA_MODEL, stream: true }),
+    });
+    if (!res.ok) throw new Error(`Ollama returned ${res.status}`);
+    let lastLogged = -1;
+    for await (const part of ollamaLines(res)) {
+      if (typeof part.error === 'string') throw new Error(part.error);
+      if (part.status === 'success') {
+        console.log(`✓ ${OLLAMA_MODEL} ready`);
+        return;
+      }
+      // log every 10% of each layer, not every progress line
+      if (typeof part.total === 'number' && typeof part.completed === 'number' && part.total > 0) {
+        const tenth = Math.floor((part.completed / part.total) * 10);
+        if (tenth !== lastLogged) {
+          lastLogged = tenth;
+          console.log(`  … ${OLLAMA_MODEL}: ${tenth * 10}% of ${Math.round(part.total / 1e6)} MB`);
+        }
+      }
+    }
+    throw new Error('the download ended without finishing');
+  } catch (e) {
+    console.warn(`! downloading ${OLLAMA_MODEL} failed: ${String(e)}`);
   }
 }
